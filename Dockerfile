@@ -15,7 +15,7 @@ RUN apk add --no-cache git
 RUN CGO_ENABLED=0 GOBIN=/out go install -trimpath -ldflags="-s -w" github.com/Diniboy1123/usque@${USQUE_REF}
 
 # --- рабочий образ ---
-FROM alpine:3.20
+FROM alpine:3.25
 RUN apk add --no-cache python3 wireguard-tools-wg iproute2 curl ca-certificates tini openssl
 COPY --from=awg /out/ /usr/local/bin/
 COPY --from=usque /out/ /usr/local/bin/
