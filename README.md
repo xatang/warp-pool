@@ -1,5 +1,7 @@
 # warp-pool
 
+[![CI](https://github.com/xatang/warp-pool/actions/workflows/ci.yml/badge.svg)](https://github.com/xatang/warp-pool/actions/workflows/ci.yml)
+
 Пул туннелей Cloudflare WARP для Xray / 3x-ui, который сам себя чинит.
 
 Один WARP-outbound в 3x-ui — единая точка отказа: аккаунт протухает, эндпоинт деградирует,
@@ -203,6 +205,28 @@ docker compose run --rm warp-pool down                      # снять инт�
 - Аккаунты, зарегистрированные пачкой, иногда приходят мёртвыми — демон это распознаёт и
   перерегистрирует.
 - `ENGINE=awg`: рестарт контейнера коротко рвёт туннели (userspace-процессы).
+
+## Разработка и релизы
+
+Проект не требует внешних Python-зависимостей (только стандартная библиотека Python 3.11+).
+
+```bash
+# запуск автотестов и валидации конфигов
+python -m unittest discover -s tests -v
+
+# сборка архива и контрольных сумм в dist/
+python scripts/pack.py
+```
+
+Для выпуска нового релиза:
+
+1. Обновите `version` в `pyproject.toml` и замержите изменения в `main` через Pull Request.
+2. Создайте и запушьте тег формата `vX.Y.Z`, совпадающий с версией в `pyproject.toml`:
+   ```bash
+   git tag -a v1.0.0 -m "Release v1.0.0"
+   git push origin v1.0.0
+   ```
+3. Workflow `Release` сверит версию, прогонит тесты, соберёт `warp-pool-X.Y.Z.tar.gz` + `SHA256SUMS.txt` и опубликует GitHub Release.
 
 ## Отказ от ответственности
 

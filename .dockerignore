@@ -1,5 +1,9 @@
 data/
 .env
 .git/
+.github/
 *.md
 __pycache__/
+dist/
+tests/
+scripts/

@@ -21,6 +21,7 @@ import logging
 import os
 import random
 import signal
+import socket
 import subprocess
 import sys
 import time
@@ -96,7 +97,7 @@ ACTION_COOLDOWN = env_int("ACTION_COOLDOWN", 120)
 REG_COOLDOWN = env_int("REG_COOLDOWN", 600)
 MAX_REG_PER_HOUR = env_int("MAX_REG_PER_HOUR", 6)
 
-HOST_NAME = os.environ.get("HOST_NAME", os.uname().nodename)
+HOST_NAME = os.environ.get("HOST_NAME", socket.gethostname())
 SUMMARY_INTERVAL = env_int("SUMMARY_INTERVAL", 600)
 DEAD_ACCOUNT_AFTER = env_int("DEAD_ACCOUNT_AFTER", 300)  # сек без единого handshake → аккаунт битый
 

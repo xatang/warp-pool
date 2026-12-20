@@ -1,0 +1,12 @@
+[project]
+name = "warp-pool"
+version = "1.0.0"
+description = "Self-healing Cloudflare WARP tunnel pool (WireGuard, AmneziaWG, MASQUE) for Xray / 3x-ui"
+readme = "README.md"
+requires-python = ">=3.11"
+dependencies = []
+
+[project.urls]
+Homepage = "https://github.com/xatang/warp-pool"
+Repository = "https://github.com/xatang/warp-pool"
+Issues = "https://github.com/xatang/warp-pool/issues"

@@ -2,3 +2,7 @@ data/
 .env
 __pycache__/
 *.pyc
+dist/
+.pytest_cache/
+.ruff_cache/
+*.egg-info/
