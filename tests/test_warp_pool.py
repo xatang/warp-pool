@@ -112,6 +112,24 @@ class TestEndpointBook(unittest.TestCase):
             self.assertTrue(book.port_banned("2408"))
             self.assertTrue(book.is_bad("188.114.96.5:2408"))
 
+    def test_subnet_ban_and_pick_respects_allowed_subnets(self) -> None:
+        book = warp_pool.EndpointBook({})
+        with mock.patch.object(warp_pool, "ENGINE", "wg"), \
+             mock.patch.object(warp_pool, "AUTO_ENDPOINTS", True), \
+             mock.patch.object(warp_pool, "BAD_SUBNET_AFTER", 2), \
+             mock.patch.object(warp_pool, "BAD_PORT_AFTER", 10), \
+             mock.patch.object(warp_pool, "BAD_ENDPOINT_TTL", 3600), \
+             mock.patch.object(warp_pool, "AUTO_SUBNETS", ["162.159.195.0/24", "188.114.96.0/24"]):
+            book.mark_bad("188.114.96.1:1701")
+            self.assertFalse(book.subnet_banned("188.114.96"))
+            book.mark_bad("188.114.96.2:908")
+            self.assertTrue(book.subnet_banned("188.114.96"))
+            self.assertTrue(book.is_bad("188.114.96.99:894"))
+            self.assertIn("188.114.96.0/24", book.stats()["banned_subnets"])
+
+            picked = book.pick(busy=set(), avoid_subnets=set(), after=None)
+            self.assertTrue(picked.startswith("162.159.195."), msg=f"unexpected pick: {picked}")
+
     def test_pick_fixed_avoids_busy_and_subnet(self) -> None:
         book = warp_pool.EndpointBook({})
         fixed = ["162.159.192.1:2408", "162.159.192.2:2408", "188.114.96.1:1701"]
@@ -178,6 +196,70 @@ class TestPoolLogic(unittest.TestCase):
                 state_path.write_text("{broken json", encoding="utf-8")
                 recovered = warp_pool.Pool()
                 self.assertIsNone(recovered.tunnels[0].endpoint)
+
+    def test_bootstrap_deduplicates_and_filters_subnets(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp)
+            state_path = tmp_path / "state.json"
+            state_path.write_text(json.dumps({
+                "tunnels": {
+                    "1": {"account": {"private_key": "k1", "peer_public_key": "p", "v4": "172.16.0.2"},
+                          "endpoint": "162.159.195.10:908"},
+                    "2": {"account": {"private_key": "k2", "peer_public_key": "p", "v4": "172.16.0.2"},
+                          "endpoint": "162.159.195.10:908"},
+                    "3": {"account": {"private_key": "k3", "peer_public_key": "p", "v4": "172.16.0.2"},
+                          "endpoint": "188.114.96.1:1701"},
+                },
+                "endpoints": {"good": {"188.114.96.1:1701": warp_pool.now()}, "bad": {}},
+            }), encoding="utf-8")
+            with mock.patch.object(warp_pool, "DATA_DIR", tmp_path), \
+                 mock.patch.object(warp_pool, "STATE_PATH", state_path), \
+                 mock.patch.object(warp_pool, "RUN_DIR", tmp_path / "run"), \
+                 mock.patch.object(warp_pool, "TUNNELS", 3), \
+                 mock.patch.object(warp_pool, "ENGINE", "wg"), \
+                 mock.patch.object(warp_pool, "AUTO_ENDPOINTS", True), \
+                 mock.patch.object(warp_pool, "AUTO_SUBNETS", ["162.159.195.0/24", "162.159.192.0/24"]), \
+                 mock.patch.object(warp_pool, "DRY_RUN", True):
+                pool = warp_pool.Pool()
+                pool.bootstrap()
+                eps = [t.endpoint for t in pool.tunnels]
+                self.assertEqual(len(set(eps)), 3)
+                self.assertEqual(eps[0], "162.159.195.10:908")
+                for ep in eps:
+                    self.assertIn(warp_pool._subnet(ep), {"162.159.195", "162.159.192"})
+
+    def test_slow_egress_switches_endpoint_without_rotating_account(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp)
+            with mock.patch.object(warp_pool, "DATA_DIR", tmp_path), \
+                 mock.patch.object(warp_pool, "STATE_PATH", tmp_path / "state.json"), \
+                 mock.patch.object(warp_pool, "TUNNELS", 2), \
+                 mock.patch.object(warp_pool, "ENGINE", "wg"), \
+                 mock.patch.object(warp_pool, "DRY_RUN", True), \
+                 mock.patch.object(warp_pool, "ACTION_COOLDOWN", 0), \
+                 mock.patch.object(warp_pool, "EGRESS_FAIL_THRESHOLD", 2), \
+                 mock.patch.object(warp_pool, "EGRESS_MAX_MS", 1500):
+                pool = warp_pool.Pool()
+                for idx, ep in enumerate(("162.159.195.10:908", "188.114.96.1:1701")):
+                    t = pool.tunnels[idx]
+                    t.account = {"private_key": f"k{idx}", "peer_public_key": "p", "v4": "172.16.0.2"}
+                    t.endpoint = ep
+                # Simulate tunnel 2 having slow IPv4 egress while tunnel 1 is healthy
+                pool.tunnels[0].egress_fails = 0
+                pool.tunnels[1].egress_fails = 2
+                pool.tunnels[1].egress_ms = 2400
+                pool.tick(1)
+                self.assertNotEqual(pool.tunnels[1].endpoint, "188.114.96.1:1701")
+                self.assertEqual(pool.tunnels[1].rotations, 0)
+                self.assertTrue(pool.book.is_bad("188.114.96.1:1701"))
+
+                # If ALL tunnels have slow egress, do not switch endpoints
+                ep0, ep1 = pool.tunnels[0].endpoint, pool.tunnels[1].endpoint
+                pool.tunnels[0].egress_fails = 2
+                pool.tunnels[1].egress_fails = 2
+                pool.tick(2)
+                self.assertEqual(pool.tunnels[0].endpoint, ep0)
+                self.assertEqual(pool.tunnels[1].endpoint, ep1)
 
 
 class TestDryRunAndCli(unittest.TestCase):
