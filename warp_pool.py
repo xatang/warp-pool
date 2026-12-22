@@ -87,11 +87,18 @@ AUTO_PORTS = [int(x) for x in os.environ.get(
     "AUTO_PORTS", "2408,1701,500,4500,854,878,894,908,928,987,1002,2371,7559,8854").split(",") if x.strip()]
 BAD_ENDPOINT_TTL = env_int("BAD_ENDPOINT_TTL", 6 * 3600)  # сколько не выдавать эндпоинт, на котором туннель лёг
 BAD_PORT_AFTER = env_int("BAD_PORT_AFTER", 3)            # столько разных IP легли на одном порту → порт в бан
+BAD_SUBNET_AFTER = env_int("BAD_SUBNET_AFTER", 2)        # столько разных эндпоинтов легли в одной /24 → /24 в бан
 
 PROBE_URL = os.environ.get("PROBE_URL", "https://www.cloudflare.com/cdn-cgi/trace")
+# Внешняя IPv4-проба (ловит тормозной/протухший IPv4 egress отдельного POP, напр. ARN, пока trace по IPv6 жив).
+# Для masque по умолчанию выключена (пусто), чтобы не крутить узкий пул транспортов из-за джиттера.
+_DEFAULT_EGRESS_URL = "" if ENGINE == "masque" else "https://www.google.com/generate_204"
+EGRESS_PROBE_URL = os.environ.get("EGRESS_PROBE_URL", _DEFAULT_EGRESS_URL).strip()
+EGRESS_MAX_MS = env_int("EGRESS_MAX_MS", 1500)
 PROBE_INTERVAL = env_int("PROBE_INTERVAL", 30)
 PROBE_TIMEOUT = env_int("PROBE_TIMEOUT", 8)
 FAIL_THRESHOLD = env_int("FAIL_THRESHOLD", 3)
+EGRESS_FAIL_THRESHOLD = env_int("EGRESS_FAIL_THRESHOLD", FAIL_THRESHOLD)
 ENDPOINT_TRIES = env_int("ENDPOINT_TRIES", 2)
 ACTION_COOLDOWN = env_int("ACTION_COOLDOWN", 120)
 REG_COOLDOWN = env_int("REG_COOLDOWN", 600)
@@ -385,6 +392,8 @@ class Tunnel:
         self.last_action = 0.0
         self.last_ok: float | None = None
         self.latency_ms: int | None = None
+        self.egress_ms: int | None = None
+        self.egress_fails = 0
         self.colo: str | None = None
         self.exit_ip: str | None = None
         self.up = False
@@ -397,11 +406,15 @@ class Tunnel:
                 "last_reg": self.last_reg, "rotations": self.rotations}
 
     def summary(self) -> dict:
-        return {"tunnel": self.name, "up": self.up, "latency_ms": self.latency_ms,
-                "colo": self.colo, "exit_ip": self.exit_ip, "endpoint": self.endpoint,
-                "fails": self.fails, "rotations": self.rotations,
-                "last_ok": iso(self.last_ok) if self.last_ok else None,
-                "account_since": (self.account or {}).get("registered_at")}
+        d = {"tunnel": self.name, "up": self.up, "latency_ms": self.latency_ms,
+             "colo": self.colo, "exit_ip": self.exit_ip, "endpoint": self.endpoint,
+             "fails": self.fails, "rotations": self.rotations,
+             "last_ok": iso(self.last_ok) if self.last_ok else None,
+             "account_since": (self.account or {}).get("registered_at")}
+        if self.egress_ms is not None or self.egress_fails:
+            d["egress_ms"] = self.egress_ms
+            d["egress_fails"] = self.egress_fails
+        return d
 
     # --- сеть
     def apply(self) -> None:
@@ -512,6 +525,13 @@ class Tunnel:
         if ENGINE == "masque":  # транспорт задаётся при запуске usque — перезапускаем процесс
             self.apply()
             return
+        if ENGINE == "wg":
+            # Сброс линка очищает ключи сессии ядра: при смене anycast-POP новый handshake проходит сразу,
+            # а не ждёт ~15с таймаута keepalive.
+            run(["ip", "link", "set", "dev", self.name, "down"], check=False)
+            run([WG_BIN, "set", self.name, "peer", self.account["peer_public_key"], "endpoint", self.endpoint])
+            self._ensure_routes()
+            return
         run([WG_BIN, "set", self.name, "peer", self.account["peer_public_key"], "endpoint", self.endpoint])
 
     def teardown(self) -> None:
@@ -546,11 +566,36 @@ class Tunnel:
         if up:
             self.latency_ms = int(float(fields.get("__t", "0")) * 1000)
             self.colo, self.exit_ip = fields.get("colo"), fields.get("ip")
+            if EGRESS_PROBE_URL:
+                self.probe_egress()
         else:
             self.latency_ms = None
+            self.egress_ms = None
             log.debug("%s: probe fail rc=%s warp=%s err=%s", self.name, p.returncode,
                       fields.get("warp"), p.stderr.strip()[:200])
         return up
+
+    def probe_egress(self) -> bool:
+        """Проверка внешнего IPv4 egress: ловит тормозные/протухшие POP (когда trace по IPv6 ещё отвечает)."""
+        timeout = min(PROBE_TIMEOUT, max(3, (EGRESS_MAX_MS + 999) // 1000 + 1)) if EGRESS_MAX_MS > 0 else PROBE_TIMEOUT
+        p = subprocess.run(
+            ["curl", "-4", "-sS", "--interface", self.name, "-o", "/dev/null",
+             "-m", str(timeout), "-w", "%{http_code} %{time_total}", EGRESS_PROBE_URL],
+            capture_output=True, text=True)
+        parts = p.stdout.strip().split()
+        code = int(parts[0]) if parts and parts[0].isdigit() else 0
+        ms = int(float(parts[1]) * 1000) if len(parts) >= 2 else None
+        ok_egress = (p.returncode == 0 and 200 <= code < 400
+                     and ms is not None and (EGRESS_MAX_MS <= 0 or ms <= EGRESS_MAX_MS))
+        if ok_egress:
+            self.egress_ms, self.egress_fails = ms, 0
+        else:
+            self.egress_ms = ms if p.returncode == 0 else None
+            self.egress_fails += 1
+            log.debug("%s: egress v4 fail rc=%s code=%s ms=%s (%d/%d) err=%s",
+                      self.name, p.returncode, code, self.egress_ms, self.egress_fails,
+                      EGRESS_FAIL_THRESHOLD, p.stderr.strip()[:120])
+        return ok_egress
 
 
 def dry_should_fail(n: int, loop_no: int) -> bool:
@@ -594,8 +639,9 @@ class EndpointBook:
     def stats(self) -> dict:
         self._prune()
         ports = sorted({_port(e) for e in self.bad if self.port_banned(_port(e))})
+        subnets = sorted({_subnet(e) + ".0/24" for e in self.bad if self.subnet_banned(_subnet(e))})
         return {"mode": "auto" if AUTO_ENDPOINTS else "fixed", "known_good": len(self.good),
-                "banned": sorted(self.bad), "banned_ports": ports}
+                "banned": sorted(self.bad), "banned_ports": ports, "banned_subnets": subnets}
 
     def _prune(self) -> None:
         t = now()
@@ -613,8 +659,17 @@ class EndpointBook:
         ips = {e.rsplit(":", 1)[0] for e, u in self.bad.items() if u > t and _port(e) == port}
         return AUTO_ENDPOINTS and ENGINE != "masque" and len(ips) >= BAD_PORT_AFTER
 
+    def subnet_banned(self, subnet: str) -> bool:
+        if not (AUTO_ENDPOINTS and ENGINE != "masque" and BAD_SUBNET_AFTER > 0):
+            return False
+        t = now()
+        eps = {e for e, u in self.bad.items() if u > t and _subnet(e) == subnet}
+        return len(eps) >= BAD_SUBNET_AFTER
+
     def is_bad(self, ep: str) -> bool:
-        return self.bad.get(ep, 0) > now() or self.port_banned(_port(ep))
+        return (self.bad.get(ep, 0) > now()
+                or self.port_banned(_port(ep))
+                or self.subnet_banned(_subnet(ep)))
 
     def mark_good(self, ep: str | None) -> None:
         if ep:
@@ -626,8 +681,12 @@ class EndpointBook:
             return
         self.good.pop(ep, None)
         self.bad[ep] = now() + BAD_ENDPOINT_TTL
-        log.info("[endpoint_banned] %s не выдаётся %d ч%s", ep, BAD_ENDPOINT_TTL // 3600,
-                 f"; порт {_port(ep)} в бане целиком" if self.port_banned(_port(ep)) else "")
+        extra = ""
+        if self.port_banned(_port(ep)):
+            extra += f"; порт {_port(ep)} в бане целиком"
+        if self.subnet_banned(_subnet(ep)):
+            extra += f"; подсеть {_subnet(ep)}.0/24 в бане целиком"
+        log.info("[endpoint_banned] %s не выдаётся %d ч%s", ep, BAD_ENDPOINT_TTL // 3600, extra)
 
     def pick(self, busy: set, avoid_subnets: set, after: str | None) -> str:
         ok = lambda e: e not in busy and not self.is_bad(e)  # noqa: E731
@@ -651,17 +710,19 @@ class EndpointBook:
                         return e
             return ring[0]
         # auto: сначала проверенные рабочие, потом случайные новые
+        allowed_subnets = {s.split("/")[0].rsplit(".", 1)[0] for s in AUTO_SUBNETS}
         for e, _ in sorted(self.good.items(), key=lambda kv: kv[1], reverse=True):
-            if ok(e) and _subnet(e) not in avoid_subnets:
+            if ok(e) and _subnet(e) in allowed_subnets and _subnet(e) not in avoid_subnets:
                 return e
         ports = [p for p in AUTO_PORTS if not self.port_banned(str(p))] or AUTO_PORTS
+        subnets = [s for s in AUTO_SUBNETS if not self.subnet_banned(s.split("/")[0].rsplit(".", 1)[0])] or AUTO_SUBNETS
         for attempt in range(400):
-            net = random.choice(AUTO_SUBNETS)
+            net = random.choice(subnets)
             base = net.split("/")[0].rsplit(".", 1)[0]
             e = f"{base}.{random.randint(1, 254)}:{random.choice(ports)}"
             if ok(e) and (attempt >= 200 or _subnet(e) not in avoid_subnets):
                 return e
-        return f"{AUTO_SUBNETS[0].split('/')[0].rsplit('.', 1)[0]}.1:2408"
+        return f"{subnets[0].split('/')[0].rsplit('.', 1)[0]}.1:{ports[0]}"
 
 
 # ---------------------------------------------------------------- пул
@@ -764,6 +825,8 @@ class Pool:
     # --- основной цикл
     def bootstrap(self) -> None:
         check_host()
+        seen_eps: set[str] = set()
+        allowed_subnets = {s.split("/")[0].rsplit(".", 1)[0] for s in AUTO_SUBNETS}
         for t in self.tunnels:
             if t.account and not is_engine_account(t.account):
                 # сменили ENGINE между wg/awg и masque: ключ другого типа, нужен новый аккаунт
@@ -774,9 +837,23 @@ class Pool:
                 t.last_action = now()
                 if self.new_account(t):
                     notify("account_created", t.name, f"аккаунт создан, эндпоинт {t.endpoint}", self)
+                    if t.endpoint:
+                        seen_eps.add(t.endpoint)
                 continue
-            if not t.endpoint or (ENGINE == "masque" and t.endpoint not in MASQUE_EPS):
+            bad_ep = (
+                not t.endpoint
+                or t.endpoint in seen_eps
+                or self.book.is_bad(t.endpoint)
+                or (ENGINE == "masque" and t.endpoint not in MASQUE_EPS)
+                or (AUTO_ENDPOINTS and ENGINE != "masque" and _subnet(t.endpoint) not in allowed_subnets)
+            )
+            if bad_ep:
+                old = t.endpoint
                 t.endpoint = self.pick_endpoint(t)
+                if old:
+                    log.info("%s: эндпоинт заменён при старте %s → %s", t.name, old, t.endpoint)
+            if t.endpoint:
+                seen_eps.add(t.endpoint)
             t.apply()
             log.info("%s: поднят из state (эндпоинт %s)", t.name, t.endpoint)
         self.save()
@@ -795,7 +872,8 @@ class Pool:
             t.up = t.probe(loop_no)
             if t.up:
                 t.last_ok = now()
-                self.book.mark_good(t.endpoint)
+                if t.egress_fails == 0:
+                    self.book.mark_good(t.endpoint)
                 if t.degraded:
                     t.degraded = False
                     notify("recovered", t.name, f"туннель снова жив, {t.latency_ms} мс, {t.colo}", self)
@@ -858,15 +936,29 @@ class Pool:
                        else f"прошлая регистрация < {REG_COOLDOWN // 60} мин назад")
                 notify("rotation_blocked", t.name, f"туннель лежит, ротация отложена: {why}", self)
 
-    def switch_endpoint(self, t: Tunnel) -> None:
+        # Туннель жив по trace, но внешний IPv4 egress стабильно тормозит/таймаутится → меняем эндпоинт (аккаунт не трогаем).
+        slow = [t for t in self.tunnels if t.account and t.up and t.egress_fails >= EGRESS_FAIL_THRESHOLD]
+        if slow and not (live and len(slow) == len(live)):
+            for t in slow:
+                if now() - t.last_action < ACTION_COOLDOWN or self.book.size() <= 1:
+                    continue
+                t.last_action = now()
+                why = f"IPv4 egress {t.egress_ms}мс > {EGRESS_MAX_MS}мс" if t.egress_ms is not None else "IPv4 egress таймаут"
+                self.switch_endpoint(t, count_try=False, reason=why)
+
+    def switch_endpoint(self, t: Tunnel, count_try: bool = True, reason: str = "") -> None:
         old = t.endpoint
         self.book.mark_bad(old)
         t.endpoint = self.pick_endpoint(t)
-        t.endpoint_changes += 1
+        if count_try:
+            t.endpoint_changes += 1
         t.set_endpoint()
         t.fails = 0
+        t.egress_fails = 0
+        t.egress_ms = None
         self.save()
-        notify("endpoint_changed", t.name, f"{old} → {t.endpoint}", self)
+        msg = f"{old} → {t.endpoint}" + (f" ({reason})" if reason else "")
+        notify("endpoint_changed", t.name, msg, self)
 
     def log_summary(self) -> None:
         """Строка состояния: при первом цикле, при смене набора живых туннелей и раз в SUMMARY_INTERVAL."""
