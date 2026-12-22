@@ -1,6 +1,6 @@
 [project]
 name = "warp-pool"
-version = "1.0.0"
+version = "1.1.0"
 description = "Self-healing Cloudflare WARP tunnel pool (WireGuard, AmneziaWG, MASQUE) for Xray / 3x-ui"
 readme = "README.md"
 requires-python = ">=3.11"
