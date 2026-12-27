@@ -1,5 +1,5 @@
 # --- AmneziaWG (userspace) для ENGINE=awg: amneziawg-go + утилита awg ---
-FROM golang:1.25-alpine AS awg
+FROM golang:1.27-alpine AS awg
 ARG AWG_GO_REF=v3.1.20260828
 RUN apk add --no-cache git make gcc musl-dev linux-headers bash
 RUN git clone --depth 1 --branch ${AWG_GO_REF} https://github.com/amnezia-vpn/amneziawg-go /src/awg-go \
@@ -9,7 +9,7 @@ RUN git clone --depth 1 https://github.com/amnezia-vpn/amneziawg-tools /src/awg-
  && install -m 0755 /src/awg-tools/src/wg /out/awg
 
 # --- usque (MASQUE-клиент WARP) для ENGINE=masque; HTTP/2-режим есть только после v1.5.0 ---
-FROM golang:1.26-alpine AS usque
+FROM golang:1.27-alpine AS usque
 ARG USQUE_REF=6aa03fc97d12848dce34eedbd187fb1077b5d1ea
 RUN apk add --no-cache git
 RUN CGO_ENABLED=0 GOBIN=/out go install -trimpath -ldflags="-s -w" github.com/Diniboy1123/usque@${USQUE_REF}
